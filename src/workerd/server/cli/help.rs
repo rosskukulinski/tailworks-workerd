@@ -60,7 +60,8 @@ Cluster (experimental):
   AZURE_STORAGE_SERVICE_ENDPOINT, else AKS Workload Identity's
   AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE.
   WORKERD_CLUSTER_KEY, or the file that WORKERD_CLUSTER_KEY_FILE names,
-  overrides the config's cluster key, WORKERD_CLUSTER_BUCKET its bucket.
+  overrides the config's cluster key, WORKERD_CLUSTER_BUCKET its bucket,
+  WORKERD_CLUSTER_NODE_ID its stable node id (nodeId).
   On SIGTERM, after any shutdown delay, an instance hands its objects to
   its peers and exits within WORKERD_CLUSTER_STOP_TIMEOUT_MS, or else
   stopTimeoutMs (8 s by default). GET /ready on the cluster address

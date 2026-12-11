@@ -28,6 +28,7 @@ fn a_renewal_whose_answer_was_lost_is_not_a_fence() {
             instance: a.instance,
             draining: false,
             write: 0,
+            stable: false,
         };
         let body = serde_json::to_vec(&landed).unwrap();
         bucket.put(&node_key("a"), body, &[]).await.unwrap();
@@ -148,6 +149,7 @@ fn two_late_renewals_of_ours_are_not_a_fence() {
                 instance: a.instance,
                 draining: false,
                 write: 0,
+                stable: false,
             };
             serde_json::to_vec(&record).unwrap()
         };
@@ -178,6 +180,62 @@ fn a_listing_deletes_records_long_expired() {
     });
 }
 
+/// A process under a stable node id (`ClusterConfig.nodeId`) takes over the
+/// record its predecessor left, live or not, on its first renewal; that
+/// predecessor's next renewal fences it. Without a stable id, the same
+/// record is a fence.
+#[test]
+fn a_stable_node_id_takes_its_record_over_once() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let crashed = Registry::new(bucket.clone(), "a", "a:1", 10_000).stable(true);
+        crashed.renew(0).await.unwrap();
+        // Its lease holds until 10s; a random id's process can't take it.
+        let fresh = Registry::new(bucket.clone(), "a", "a:2", 10_000);
+        assert!(matches!(fresh.renew(1_000).await, Err(Error::Fenced(_))));
+        let restarted = Registry::new(bucket.clone(), "a", "a:2", 10_000).stable(true);
+        assert_eq!(restarted.renew(1_000).await.unwrap(), 11_000);
+        let (body, _) = bucket.get(&node_key("a")).await.unwrap().unwrap();
+        let record: NodeRecord = serde_json::from_slice(&body).unwrap();
+        assert_eq!(record.instance, restarted.instance);
+        assert_eq!(record.address, "a:2");
+        assert!(record.stable);
+        assert_eq!(restarted.renew(2_000).await.unwrap(), 12_000);
+        // Two processes under one id, which its supervisor must not start:
+        // the earlier one's renewal fences it, and the later one keeps the
+        // record.
+        assert!(matches!(crashed.renew(3_000).await, Err(Error::Fenced(_))));
+        assert_eq!(restarted.renew(4_000).await.unwrap(), 14_000);
+        // A record written over ours after the first renewal still fences.
+        let other = NodeRecord {
+            instance: restarted.instance + 1,
+            ..record
+        };
+        let body = serde_json::to_vec(&other).unwrap();
+        bucket.put(&node_key("a"), body, &[]).await.unwrap();
+        assert!(matches!(restarted.renew(5_000).await, Err(Error::Fenced(_))));
+    });
+}
+
+/// A stable id's record stays however long it is expired: a later process
+/// under the id takes it over, and a late copy of a deletion must not
+/// remove the record that process writes.
+#[test]
+fn a_listing_keeps_a_stable_ids_record() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let a = Registry::new(bucket.clone(), "a", "a:1", 10_000).stable(true);
+        let c = Registry::new(bucket.clone(), "c", "c:1", 10_000);
+        a.renew(0).await.unwrap();
+        c.renew(115_000).await.unwrap();
+        let live = c.peers(115_000).await.unwrap();
+        assert_eq!(live.iter().map(|p| &*p.node).collect::<Vec<_>>(), ["c"]);
+        let keys: Vec<_> = bucket.list("nodes/").await.unwrap();
+        let keys: Vec<_> = keys.iter().map(|e| &*e.key).collect();
+        assert_eq!(keys, ["nodes/a.json", "nodes/c.json"]);
+    });
+}
+
 #[test]
 fn a_deregistration_outlasts_a_renewal_of_ours_that_landed_first() {
     block_on(async {
@@ -193,6 +251,7 @@ fn a_deregistration_outlasts_a_renewal_of_ours_that_landed_first() {
             instance: a.instance,
             draining: false,
             write: 0,
+            stable: false,
         };
         let body = serde_json::to_vec(&landed).unwrap();
         bucket.put(&node_key("a"), body, &[]).await.unwrap();
@@ -275,6 +334,7 @@ fn a_stale_listing_or_fetch_does_not_overwrite_newer_peer_state() {
             instance: 0,
             draining: false,
             write: 0,
+            stable: false,
         };
         bucket
             .put(

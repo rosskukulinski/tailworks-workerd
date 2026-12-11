@@ -490,7 +490,8 @@ fn is_public(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A new instance's id (`NodeRecord::node`): 16 random bytes in lowercase hex.
+/// A new instance's id (`NodeRecord::node`) unless it has a stable one (`ClusterConfig.nodeId`): 16
+/// random bytes in lowercase hex.
 fn new_node_id() -> String {
     cluster::hex(&rand::random::<[u8; 16]>())
 }
@@ -621,10 +622,21 @@ impl ClusterNode {
                 "cluster: unsafeTimeDivisor {divisor} rounds a lease time down to 0 ms"
             ));
         };
+        let (node, stable) = match text(conf.get_node_id())?.as_str() {
+            "" => (new_node_id(), false),
+            id if is_node_id(id) => (id.to_owned(), true),
+            id => {
+                return Err(kj::failed!(
+                    "cluster.nodeId {id:?} is not 32 lowercase hex digits, such as the output of \
+                     `openssl rand -hex 16`"
+                ));
+            }
+        };
         let setup = cluster::Setup {
             url: text(conf.get_bucket())?,
             options: options.iter().map(text).collect::<Result<_>>()?,
-            node: new_node_id(),
+            node,
+            stable,
             address: address.clone(),
             timing,
             key: text(conf.get_key())?.into_bytes(),
@@ -984,6 +996,11 @@ impl ClusterNode {
                     tracing::warn!("scheduling an adopted alarm: {}", e.description());
                 }
             };
+            // Those an earlier process under this stable node id indexed, the first time
+            // (`Cluster::join`): no peer adopts them while this node is live.
+            for alarm in self.cluster.take_inherited() {
+                schedule(alarm);
+            }
             self.cluster.alarms_round(cluster::now_ms(), schedule).await;
         }
     }

@@ -142,6 +142,46 @@ fn arming_waits_only_for_new_or_earlier_alarms() {
     });
 }
 
+/// A process under a stable node id inherits what the last one indexed:
+/// each object's earliest alarm, to schedule, its entry kept and the rest
+/// deleted as stale; and its own entries' `seq`s continue the last ones'.
+#[test]
+fn a_restarted_stable_node_inherits_its_index() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let crashed = Index::new(bucket.clone(), "n1", 0, 0);
+        crashed.arm("ns", "a", Some(b"room"), Some(20)).await.unwrap();
+        crashed.arm("ns", "a", Some(b"room"), Some(10)).await.unwrap();
+        crashed.arm("ns", "b", None, Some(15)).await.unwrap();
+        let last = crashed.seq.get();
+        // It crashed before tidying: a has two entries.
+        assert_eq!(
+            listed(&alarms, "n1").await,
+            [at(10, "a"), at(15, "b"), at(20, "a")]
+        );
+        let restarted = Index::new(bucket, "n1", 0, 0);
+        let inherited = restarted.inherit().await.unwrap();
+        let adopted = |at_ms, actor: &str, name: Option<&[u8]>| Adopted {
+            namespace: "ns".into(),
+            actor: actor.into(),
+            name: name.map(<[u8]>::to_vec),
+            at_ms,
+        };
+        assert_eq!(
+            inherited,
+            [adopted(10, "a", Some(b"room")), adopted(15, "b", None)]
+        );
+        assert_eq!(restarted.seq.get(), last);
+        restarted.tidy().await;
+        assert_eq!(listed(&alarms, "n1").await, [at(10, "a"), at(15, "b")]);
+        // The alarm moves later as it would have under the last process.
+        restarted.arm("ns", "a", Some(b"room"), Some(30)).await.unwrap();
+        restarted.tidy().await;
+        assert_eq!(listed(&alarms, "n1").await, [at(15, "b"), at(30, "a")]);
+    });
+}
+
 #[test]
 fn moving_back_to_a_stale_entrys_time_keeps_an_entry() {
     block_on(async {

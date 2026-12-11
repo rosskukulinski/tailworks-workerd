@@ -386,10 +386,12 @@ pub struct Thread {
 impl Thread {
     /// Starts the lease thread for `node` at `address`, its body `within`
     /// the process's setup. `open` opens the thread's bucket client on it;
-    /// what it answers is this call's answer.
+    /// what it answers is this call's answer. `stable`: the node id is
+    /// stable across restarts (`Registry::stable`).
     pub fn spawn(
         open: impl FnOnce() -> Result<Bucket> + Send + 'static,
         node: String,
+        stable: bool,
         address: String,
         timing: Timing,
         fence: Fence,
@@ -410,7 +412,8 @@ impl Thread {
                         open()?
                     };
                     let registry = Registry::new(bucket.clone(), &node, &address, timing.lease_ms)
-                        .contended_pause(ms(timing.contended_pause_ms));
+                        .contended_pause(ms(timing.contended_pause_ms))
+                        .stable(stable);
                     Ok((runtime, Keeper::new(bucket, Rc::new(registry), timing)))
                 });
                 let (runtime, keeper) = match keeper {

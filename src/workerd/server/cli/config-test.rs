@@ -616,6 +616,41 @@ fn cluster_stop_timeout_in_environment_overrides_config() {
     }
 }
 
+/// The cluster's `nodeId` in `config`.
+fn node_id_of(config: &Config) -> String {
+    let message = read(config);
+    let cluster = message
+        .get_root::<config::Reader>()
+        .unwrap()
+        .get_cluster()
+        .unwrap();
+    cluster.get_node_id().unwrap().to_string().unwrap()
+}
+
+#[test]
+fn cluster_node_id_in_environment_overrides_config() {
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    let config = stop_timeout_config(None);
+    assert_eq!(node_id_of(&config), "");
+    // Trailing whitespace, such as a file's final newline, is trimmed.
+    let value = format!("{ID}\n");
+    let config = config
+        .fill(env(&[(CLUSTER_NODE_ID, value.as_str())]))
+        .unwrap();
+    assert_eq!(node_id_of(&config), ID);
+    assert_eq!(
+        cluster_of(&config),
+        (KEY.to_owned(), "s3://bucket/prefix".to_owned())
+    );
+    // Unset or blank keeps the config's.
+    for vars in [vec![], vec![(CLUSTER_NODE_ID, " \n")]] {
+        let config = Config(config.0.clone());
+        let before = config.0.clone();
+        let config = config.fill(env(&vars)).unwrap();
+        assert_eq!(config.0, before, "{vars:?}");
+    }
+}
+
 #[test]
 fn cluster_stop_timeout_unset_or_blank_in_environment_keeps_config() {
     for configured in [None, Some(20_000)] {
