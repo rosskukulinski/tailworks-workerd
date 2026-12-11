@@ -494,6 +494,28 @@ struct ClusterConfig {
   # An instance whose event loop does not answer in time, such as one stuck in a long turn, exits
   # as before, since only the loop can stop the objects it runs. So does an instance with worker
   # threads (`--multithreaded`), whose objects the coordinator's loop does not run.
+
+  nodeId @9 :Text;
+  # This instance's identity in the cluster, stable across its restarts: 32 lowercase hex digits,
+  # such as the output of `openssl rand -hex 16`, a different one for each instance. Empty by
+  # default: each process then gets a random one.
+  #
+  # A process under a new id is a new instance. After a crash, its peers, and a process restarted
+  # in its place, take its Durable Objects over only once its lease expires, which is 20 seconds
+  # after its last renewal. A process that starts under the id of one that crashed takes that one's
+  # place at once instead: it takes over its lease record in the bucket, each of its objects at a
+  # new epoch as a request next reaches it, and the alarms it indexed.
+  #
+  # Set it only under a supervisor that starts a process under an id once the last process under it
+  # has exited, such as one that restarts the process it reaped, or a Kubernetes StatefulSet's
+  # ordinal. Two processes running under one id at once can both serve one object until the
+  # earlier one's next renewal, up to a few seconds: reads may then see stale state. Writes stay
+  # safe, as each is acknowledged only once the bucket holds it under the object's current epoch.
+  # A clean stop (SIGTERM) needs none of this: it hands its objects off.
+  #
+  # `serve`, and a binary that `workerd compile` builds, take this from the environment variable
+  # `WORKERD_CLUSTER_NODE_ID` instead when that is set, since it differs between instances whose
+  # configs are otherwise identical. A blank variable counts as unset.
 }
 
 struct TracingOptions {

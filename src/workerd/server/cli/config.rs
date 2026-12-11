@@ -98,10 +98,11 @@ impl Config {
     /// `--cluster-addr` overrides its address. A config without either is unchanged, and then
     /// `flags.advertise`, the value of `--cluster-advertise`, is an error.
     ///
-    /// Then, with `var`, the cluster's `key`, `bucket` and `stopTimeoutMs` are taken from the
-    /// environment where it sets them, over the config's: the key and bucket from
+    /// Then, with `var`, the cluster's `key`, `bucket`, `stopTimeoutMs` and `nodeId` are taken
+    /// from the environment where it sets them, over the config's: the key and bucket from
     /// [`CLUSTER_KEY`] or [`CLUSTER_KEY_FILE`] and [`CLUSTER_BUCKET`], the stop timeout from
-    /// [`CLUSTER_STOP_TIMEOUT_MS`]. See `ClusterConfig` in workerd.capnp. `var` reads an
+    /// [`CLUSTER_STOP_TIMEOUT_MS`], the node id from [`CLUSTER_NODE_ID`], which the server checks.
+    /// See `ClusterConfig` in workerd.capnp. `var` reads an
     /// environment variable and returns `None` when it is unset or empty. A key or bucket that
     /// neither the environment nor the config sets, and a stop timeout variable that is not a
     /// whole number of milliseconds up to `MAX_STOP_TIMEOUT_MS`, is an error.
@@ -146,8 +147,8 @@ impl Config {
                 (None, None) => return Ok(self),
             }
         };
-        let (key, bucket, stop_timeout) = match var {
-            None => (None, None, None),
+        let (key, bucket, stop_timeout, node_id) = match var {
+            None => (None, None, None, None),
             Some(var) => {
                 // A joined config's cluster is new, so its key and bucket are empty.
                 let (key_empty, bucket_empty) = if join.is_some() {
@@ -168,10 +169,16 @@ impl Config {
                     MAX_STOP_TIMEOUT_MS,
                 )
                 .map_err(ClusterError::Environment)?;
-                (key, bucket, stop_timeout)
+                let node_id = var(CLUSTER_NODE_ID).and_then(|id| non_blank(&id));
+                (key, bucket, stop_timeout, node_id)
             }
         };
-        if join.is_none() && key.is_none() && bucket.is_none() && stop_timeout.is_none() {
+        if join.is_none()
+            && key.is_none()
+            && bucket.is_none()
+            && stop_timeout.is_none()
+            && node_id.is_none()
+        {
             return Ok(self);
         }
         let mut message = capnp::message::Builder::new_default();
@@ -193,6 +200,9 @@ impl Config {
         }
         if let Some(timeout) = stop_timeout {
             cluster.set_stop_timeout_ms(timeout);
+        }
+        if let Some(node_id) = node_id {
+            cluster.set_node_id(node_id.as_str());
         }
         Ok(Self(words_from_bytes(
             &capnp::serialize::write_message_to_words(&message),
@@ -676,6 +686,9 @@ const MAX_SHUTDOWN_DELAY_MS: u32 = 3_600_000;
 
 /// The environment variable that holds the cluster's stop timeout, over the config's.
 pub const CLUSTER_STOP_TIMEOUT_MS: &str = "WORKERD_CLUSTER_STOP_TIMEOUT_MS";
+
+/// The environment variable that holds this instance's stable cluster node id, over the config's.
+pub const CLUSTER_NODE_ID: &str = "WORKERD_CLUSTER_NODE_ID";
 
 /// The largest stop timeout in `CLUSTER_STOP_TIMEOUT_MS`. A stop takes seconds, so a larger value
 /// is a mistake, such as a value in microseconds, that would leave a stopping node waiting for
