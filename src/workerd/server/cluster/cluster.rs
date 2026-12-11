@@ -62,8 +62,11 @@ pub struct Setup {
     pub url: String,
     /// `name=value` bucket options (see `S3::new` and `Gcs::new`).
     pub options: Vec<String>,
-    /// This instance's identity, fresh per process.
+    /// This instance's identity, fresh per process unless `stable`.
     pub node: String,
+    /// `node` is stable across restarts (`ClusterConfig.nodeId`): its
+    /// supervisor starts a process under it only once the last one exited.
+    pub stable: bool,
     /// Where peers reach this instance: `host:port`.
     pub address: String,
     /// This instance's lease: `Timing::DEFAULT`, unless a test shortens it.
@@ -101,6 +104,9 @@ pub struct Cluster {
     /// When the registration, `join`'s renewal, answered.
     registered: Cell<Option<u64>>,
     alarms: Index,
+    /// The alarms an earlier process under this stable node id indexed,
+    /// which `join` found, for the server to schedule (`take_inherited`).
+    inherited: RefCell<Vec<Adopted>>,
     /// Set once this instance lost its lease and stayed up (`degrade`).
     degraded: Cell<bool>,
 }
@@ -131,6 +137,7 @@ impl Cluster {
         let lessee = Lessee::Thread(keeper::Thread::spawn(
             open,
             setup.node.clone(),
+            setup.stable,
             setup.address.clone(),
             setup.timing,
             fence,
@@ -160,7 +167,8 @@ impl Cluster {
             &setup.address,
             setup.timing.lease_ms,
         );
-        let registry = Rc::new(registry.contended_pause(ms(setup.timing.contended_pause_ms)));
+        let registry = registry.contended_pause(ms(setup.timing.contended_pause_ms));
+        let registry = Rc::new(registry.stable(setup.stable));
         Rc::new(Self {
             alarms: Index::new(
                 bucket.clone(),
@@ -177,6 +185,7 @@ impl Cluster {
             key: setup.key,
             timing: setup.timing,
             registered: Cell::new(None),
+            inherited: RefCell::default(),
             degraded: Cell::new(false),
         })
     }
@@ -564,13 +573,28 @@ impl Cluster {
     /// every namespace's storage, which opens only under a lease, and on a
     /// slow disk takes longer than one: the lease thread renews it
     /// meanwhile, whatever turns linking takes.
+    ///
+    /// Under a stable node id, the registration takes over the record an
+    /// earlier process left, and this instance inherits the alarms that
+    /// process indexed: no peer adopts them, since the node they are indexed
+    /// under is live again (`take_inherited`).
     pub async fn join(&self) -> Result<()> {
         let probe = format!("nodes/{}.probe", self.node());
         check_conditional_writes(&self.bucket, &probe, ms(self.timing.contended_pause_ms)).await?;
         self.lessee.take_lease().await?;
         self.registered.set(Some(now_ms()));
         self.keep_lease();
+        if self.registry.is_stable() {
+            *self.inherited.borrow_mut() = self.alarms.inherit().await?;
+        }
         Ok(())
+    }
+
+    /// The alarms `join` inherited from an earlier process under this stable
+    /// node id, once: the server schedules each here, as it does an adopted
+    /// one, once its namespaces are linked.
+    pub fn take_inherited(&self) -> Vec<Adopted> {
+        std::mem::take(&mut *self.inherited.borrow_mut())
     }
 
     /// From here on, the lease thread watches the event loop that
