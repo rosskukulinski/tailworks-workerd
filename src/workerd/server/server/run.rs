@@ -387,7 +387,8 @@ async fn bind_cluster(
 /// Runs this instance's part in the cluster: schedules publication of its configured namespaces
 /// on the lease thread, then starts the peer port, peer listing, compaction, and alarm adoption.
 /// They run for the life of the process, as does the lease, which the lease thread keeps from
-/// `join` on; a lease the instance cannot keep ends it (`ClusterNode::new`).
+/// `join` on; a lease the instance cannot keep ends it, or with `degradeOnLeaseLoss` its Durable
+/// Objects (`ClusterNode::new`).
 fn start_cluster(
     factory: &Rc<Factory>,
     node: &Rc<ClusterNode>,
@@ -401,8 +402,10 @@ fn start_cluster(
     factory.spawn_detached(async move { cluster.list_loop().await });
     let cluster = Rc::clone(&node.cluster);
     factory.spawn_detached(async move { cluster.tier_loop().await });
+    let alarms = Rc::clone(node);
+    factory.spawn_detached(async move { alarms.alarms_loop().await });
     let node = Rc::clone(node);
-    factory.spawn_detached(async move { node.alarms_loop().await });
+    factory.spawn_detached(async move { node.degrade_loop().await });
     Ok(())
 }
 
