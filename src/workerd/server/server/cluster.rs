@@ -112,6 +112,19 @@ pub struct ClusterNode {
     watched: Cell<bool>,
     /// How often the event loop counts its progress while it sleeps: once a lease round.
     beat: Duration,
+    /// The lease thread's requests to stay up without Durable Objects (`degradeOnLeaseLoss`),
+    /// until `degrade_loop` takes them.
+    degrades: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<Degrade>>>,
+    /// Why this instance left the cluster and stayed up (`degrade`).
+    left: RefCell<Option<String>>,
+}
+
+/// What the lease thread asks of the loop thread once the lease cannot be kept, with
+/// `degradeOnLeaseLoss`: stop serving Durable Objects and stay up. The loop answers on `done` once
+/// it has.
+struct Degrade {
+    reason: String,
+    done: std::sync::mpsc::SyncSender<()>,
 }
 
 /// When the phases of this instance's stop end (`cluster_logic::handoff::Budget`).
@@ -493,6 +506,23 @@ fn fence_log_wait(remaining: Duration) -> Option<Duration> {
     (!wait.is_zero()).then_some(wait)
 }
 
+/// How long a fenced instance whose lease holds for `remaining` more waits for its event loop to
+/// stop its Durable Objects (`degradeOnLeaseLoss`) before it exits instead: `None` if there is no
+/// time for that. What is left after the wait goes to the exit (`fence_log_wait`).
+fn degrade_wait(remaining: Duration) -> Option<Duration> {
+    let wait = remaining.checked_sub(FENCE_SLACK + FENCE_LOG_WAIT)?;
+    (!wait.is_zero()).then_some(wait)
+}
+
+/// The error of a request for a Durable Object on an instance that left the cluster for `reason`
+/// and stayed up (`ClusterNode::degrade`).
+fn left_error(reason: &str) -> crate::Error {
+    kj::failed!(
+        "Durable Objects are unavailable on this instance: it left the cluster, as {reason}. \
+         Its peers take its objects over once its lease expires."
+    )
+}
+
 impl ClusterNode {
     /// Joins the cluster: the crate's state for `conf`, this instance at `address`.
     pub fn new(
@@ -515,13 +545,38 @@ impl ClusterNode {
             timing,
             key: text(conf.get_key())?.into_bytes(),
         };
+        // With `degradeOnLeaseLoss`, the lease thread asks the loop thread to stop the objects it
+        // runs, and the instance stays up once it has.
+        let (degrades, degrade_requests) = if conf.get_degrade_on_lease_loss() {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
         // Called on the lease thread, whatever the loop thread is doing. Peers may take this
         // instance's objects over once its lease lapses, so it stops serving first: at once,
         // without the destructors that would wait for the loop. The reason's line may block (on
         // a stalled pipe, or a lock of the logger's), so the exit is armed before it is written,
         // for while the lease still holds. With no time for that, the line goes to stderr as far
         // as a write that does not block takes it.
-        let fence = Box::new(|reason: String, remaining: Duration| {
+        //
+        // With `degradeOnLeaseLoss`, the loop thread stops serving objects instead, if it answers
+        // in time (`degrade_wait`): a loop stuck in a turn cannot stop what it runs, so the
+        // instance then exits as it would without.
+        let fence = Box::new(move |reason: String, remaining: Duration| {
+            let fenced = std::time::Instant::now();
+            if let Some(degrades) = degrades
+                && let Some(wait) = degrade_wait(remaining)
+            {
+                let (done, stopped) = std::sync::mpsc::sync_channel(1);
+                let reason = reason.clone();
+                if degrades.send(Degrade { reason, done }).is_ok()
+                    && stopped.recv_timeout(wait).is_ok()
+                {
+                    return;
+                }
+            }
+            let remaining = remaining.saturating_sub(fenced.elapsed());
             let message = format!("leaving the cluster: {reason}");
             let Some(wait) = fence_log_wait(remaining) else {
                 crate::log::fatal_nonblocking(&message);
@@ -565,7 +620,55 @@ impl ClusterNode {
             caches: RefCell::default(),
             watched: Cell::new(false),
             beat: Duration::from_millis(timing.interval_ms),
+            degrades: RefCell::new(degrade_requests),
+            left: RefCell::default(),
         }))
+    }
+
+    /// Stops serving Durable Objects when the lease thread asks (`degradeOnLeaseLoss`), and answers
+    /// it once that is done. Runs for the life of the process; returns at once without the
+    /// setting.
+    pub async fn degrade_loop(&self) {
+        let Some(mut requests) = self.degrades.borrow_mut().take() else {
+            return;
+        };
+        while let Some(Degrade { reason, done }) = requests.recv().await {
+            self.degrade(&reason);
+            let _ = done.send(());
+        }
+    }
+
+    /// Leaves the cluster and stays up, once the lease cannot be kept (`degradeOnLeaseLoss`):
+    /// stops every Durable Object this instance runs, failing their requests in flight, and from
+    /// now on fails every request for one at once (`left_error`). Nothing renews the lease, and
+    /// peers take the objects over once it expires, as after an exit.
+    fn degrade(&self, reason: &str) {
+        if self.left.borrow().is_some() {
+            return;
+        }
+        *self.left.borrow_mut() = Some(reason.to_owned());
+        self.cluster.degrade();
+        self.refusing_peers.set();
+        let error = left_error(reason);
+        let namespaces: Vec<_> = self
+            .namespaces
+            .borrow()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for namespace in namespaces {
+            namespace.abort_all(Some(&error));
+        }
+        tracing::error!(
+            "leaving the cluster: {reason}; serving on without Durable Objects \
+             (degradeOnLeaseLoss). Restart the instance to rejoin."
+        );
+    }
+
+    /// The error a request for a Durable Object fails with once this instance left the cluster
+    /// and stayed up (`degrade`); `None` while it is a member.
+    pub fn left_error(&self) -> Option<crate::Error> {
+        self.left.borrow().as_deref().map(left_error)
     }
 
     /// Marks the instance as taking traffic, as far as its listeners go, until the guard is
