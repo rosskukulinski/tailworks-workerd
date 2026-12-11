@@ -397,6 +397,47 @@ impl Index {
         Ok(nodes)
     }
 
+    /// The alarms an earlier process under this node's stable id indexed,
+    /// for this one to schedule, as `adopt` hands over a dead node's: the
+    /// earliest of each object's. No peer adopts them, as the node they are
+    /// indexed under is live again. Their entries stay, since they say what
+    /// this node wakes, and `tidy` moves or deletes them as the alarms
+    /// change; an object's later entries are stale. Runs before this node
+    /// indexes anything, so that its entries' `seq`s continue the earlier
+    /// process's and a stale one's deletion never deletes a new one.
+    pub async fn inherit(&self) -> Result<Vec<Adopted>> {
+        let entries = self.alarms.list(&self.node).await?;
+        if let Some(last) = entries.iter().map(|e| e.seq).max() {
+            self.seq.set(self.seq.get().max(last));
+        }
+        let mut inherited = Vec::new();
+        // Earliest first: an object's first entry is its alarm.
+        for entry in entries {
+            let key = (entry.namespace.clone(), entry.actor.clone());
+            let known = self.armed.borrow().contains_key(&key);
+            if known {
+                self.stale.borrow_mut().push(entry);
+                continue;
+            }
+            let name = self.alarms.name(&self.node, &entry).await?;
+            self.armed.borrow_mut().insert(
+                key,
+                Armed {
+                    indexed: Some(entry.clone()),
+                    want: Some(entry.at_ms),
+                    name: name.clone(),
+                },
+            );
+            inherited.push(Adopted {
+                namespace: entry.namespace,
+                actor: entry.actor,
+                name,
+                at_ms: entry.at_ms,
+            });
+        }
+        Ok(inherited)
+    }
+
     /// Take over this node's share of `dead` nodes' alarms, selecting the
     /// eligible serving nodes per entry's namespace (`eligible(&entry.namespace)`):
     /// each is indexed here before it goes there, so it is never in neither.
