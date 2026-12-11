@@ -451,6 +451,10 @@ impl ActorNamespace {
         if self.is_broken() {
             return Err(invalid_config_error());
         }
+        // Left the cluster and stayed up (`degradeOnLeaseLoss`): fail at once, claiming nothing.
+        if let Some(error) = self.cluster().and_then(|node| node.left_error()) {
+            return Err(error);
+        }
         self.actor_class.start_recycle();
         let key = ffi::actor_id_key(&id);
         if let Some(container) = self.led_container(&key) {
@@ -522,8 +526,12 @@ impl ActorNamespace {
 
     /// Fails in a cluster once this instance's lease has lapsed. A node stalled past its lease may
     /// have been taken over: running its actors, even to read their databases, could act on stale
-    /// data.
+    /// data. Fails too once the instance left the cluster and stayed up (`degradeOnLeaseLoss`),
+    /// while its lease, which nothing renews, has yet to lapse.
     fn require_lease(&self) -> Result<()> {
+        if let Some(error) = self.cluster().and_then(|node| node.left_error()) {
+            return Err(error);
+        }
         if self
             .cluster()
             .is_some_and(|node| !node.cluster.lease_holds())

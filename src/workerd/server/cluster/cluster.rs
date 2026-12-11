@@ -160,6 +160,7 @@ impl SharedCluster {
             key: self.key.clone(),
             timing: self.timing,
             registered: Cell::new(None),
+            degraded: Cell::new(false),
         })
     }
 
@@ -185,6 +186,8 @@ pub struct Cluster {
     /// When the registration, `join`'s renewal, answered.
     registered: Cell<Option<u64>>,
     alarms: Index,
+    /// Set once this instance lost its lease and stayed up (`degrade`).
+    degraded: Cell<bool>,
 }
 
 impl Cluster {
@@ -261,6 +264,7 @@ impl Cluster {
             key: setup.key,
             timing: setup.timing,
             registered: Cell::new(None),
+            degraded: Cell::new(false),
         })
     }
 
@@ -592,10 +596,14 @@ impl Cluster {
         }
     }
 
-    /// Compacts the logs of objects led here. Never returns.
+    /// Compacts the logs of objects led here, until this instance degrades.
+    /// Never returns.
     pub async fn tier_loop(&self) {
         loop {
             tokio::time::sleep(TIER_INTERVAL).await;
+            if self.degraded.get() {
+                std::future::pending::<()>().await;
+            }
             self.tier().await;
         }
     }
@@ -651,6 +659,27 @@ impl Cluster {
     /// Whether `start_draining` ran: this node claims nothing more.
     pub fn is_draining(&self) -> bool {
         !self.leadership.may_claim.get() || self.registry.is_draining()
+    }
+
+    /// Stops taking part in the cluster, without the process exiting, once
+    /// its lease cannot be kept and its rounds ended (`keeper::Fence`): it
+    /// claims nothing more, as a draining node does, lists no peers and
+    /// compacts no logs. It writes nothing to the bucket either: the lease
+    /// lapses, and peers take its objects over once it expires, as after an
+    /// exit. The server stops the objects it runs first.
+    ///
+    /// Captured frames the bucket lacks are not uploaded: none of them was
+    /// acknowledged, and a peer that takes an object over restores what the
+    /// bucket holds (`take_over`).
+    pub fn degrade(&self) {
+        self.degraded.set(true);
+        self.leadership.may_claim.set(false);
+        self.registry.leave();
+    }
+
+    /// Whether `degrade` ran.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.get()
     }
 
     /// The first renewal, before the node links its services, and the
