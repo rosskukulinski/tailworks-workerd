@@ -334,6 +334,7 @@ impl Sim {
             options: Vec::new(),
             address: format!("{node}:1"),
             node,
+            stable: false,
             timing: Timing {
                 lease_ms: LEASE,
                 ..Timing::DEFAULT
