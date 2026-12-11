@@ -23,7 +23,8 @@ use crate::Version;
 /// One instance's record in `nodes/<node>.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRecord {
-    /// The instance's identity: 16 random bytes, hex, new each start.
+    /// The instance's identity: 16 bytes, hex, random and new each start
+    /// unless the instance has a stable one (`stable`).
     pub node: String,
     /// Where peers reach it, `host:port`.
     pub address: String,
@@ -49,6 +50,11 @@ pub struct NodeRecord {
     /// been published during startup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespaces: Option<Vec<String>>,
+    /// The id is stable across the instance's restarts (`ClusterConfig.nodeId`):
+    /// a later process takes the record over, so a listing never deletes it
+    /// (`Registry::fetch`). Older processes write none.
+    #[serde(default)]
+    pub stable: bool,
 }
 
 /// Peer listing and cluster membership state shared between the coordinator thread and worker
@@ -114,6 +120,10 @@ pub struct Registry {
     /// How long a renewal waits to write again when its guard failed on a
     /// version that is still current.
     contended_pause: Duration,
+    /// The node id is stable across restarts (`ClusterConfig.nodeId`): the
+    /// first renewal takes over a record that an earlier process left under
+    /// it (`renew`).
+    stable: bool,
 }
 
 fn node_key(node: &str) -> String {
@@ -166,11 +176,21 @@ impl Registry {
             shared,
             writes: Cell::new(0),
             contended_pause: Duration::from_millis(Timing::DEFAULT.contended_pause_ms),
+            stable: false,
         }
     }
 
     pub(crate) fn shared(&self) -> SharedPeers {
         self.shared.clone()
+    }
+
+    /// For a node id that is stable across restarts (`ClusterConfig.nodeId`),
+    /// whose supervisor starts a process under it only once the last one
+    /// exited.
+    #[must_use]
+    pub const fn stable(mut self, stable: bool) -> Self {
+        self.stable = stable;
+        self
     }
 
     /// With `Timing::contended_pause_ms` for a lease whose times are not
@@ -235,6 +255,11 @@ impl Registry {
         &self.node
     }
 
+    /// Whether the node id is stable across restarts (`stable`).
+    pub const fn is_stable(&self) -> bool {
+        self.stable
+    }
+
     /// Where this instance listens.
     pub fn advertise(&self) -> &str {
         &self.address
@@ -253,9 +278,20 @@ impl Registry {
     /// first write requires the key to be absent (the node id is fresh per
     /// process), and every later one requires our last version, so a record
     /// someone else wrote fences this process instead of being overwritten.
+    ///
+    /// With a stable node id, the first write may find a record that an
+    /// earlier process under the id left, live or not: it replaces that one,
+    /// at the version it read. Its supervisor started this process only once
+    /// that one exited (`ClusterConfig.nodeId`). Objects that the record's
+    /// node led are then led here, and each is taken over at a new epoch as
+    /// it is next claimed, as one this process did not open is
+    /// (`Cluster::acquire_or_route`). A record written by another process
+    /// after that, or a second one found on the first write, still fences.
     pub async fn renew(&self, now_ms: u64) -> Result<u64> {
         let expires_ms = now_ms + self.ttl_ms;
         let key = node_key(&self.node);
+        let first = self.own.borrow().is_none();
+        let mut replaced = false;
         let mut guard = self
             .own
             .borrow()
@@ -277,6 +313,7 @@ impl Registry {
                 draining: self.is_draining(),
                 write: self.next_write(),
                 namespaces: self.namespaces(),
+                stable: self.stable,
             })?;
             let sent = match &guard {
                 Guard::Match(version) => Some(version.clone()),
@@ -308,6 +345,15 @@ impl Registry {
             };
             let current: NodeRecord = serde_json::from_slice(&current)?;
             if current.instance != self.instance {
+                if self.stable && first && !replaced {
+                    replaced = true;
+                    tracing::info!(
+                        "cluster: taking over node {}'s record from its previous process",
+                        self.node
+                    );
+                    guard = Guard::Match(version);
+                    continue;
+                }
                 return Err(Error::Fenced(self.node.clone()));
             }
             // Refused, but the version it named is still there: a write of
@@ -340,6 +386,7 @@ impl Registry {
                 draining: true,
                 write: self.next_write(),
                 namespaces: self.namespaces(),
+                stable: self.stable,
             };
             let body = serde_json::to_vec(&record)?;
             let guard = Guard::Match(version);
@@ -418,7 +465,8 @@ impl Registry {
             return Ok(FetchedNode::Absent);
         };
         let record: NodeRecord = serde_json::from_slice(&body)?;
-        if record.expires_ms + DEAD_RECORD_TTLS * self.ttl_ms < now_ms
+        if !record.stable
+            && record.expires_ms + DEAD_RECORD_TTLS * self.ttl_ms < now_ms
             && self
                 .bucket
                 .list(&format!("alarms/{node}/"))
@@ -432,7 +480,9 @@ impl Registry {
             // renewal's conditional write would fail and fence it. It stays
             // while it has alarms, so that survivors find them. No process
             // takes its node id again, so a late copy of this deletion
-            // (`http::Repeat::Delete`) deletes nothing written since.
+            // (`http::Repeat::Delete`) deletes nothing written since. A
+            // stable id's record is never deleted: a later process takes it
+            // over, and there is one per id, however many restarts.
             self.bucket.delete(&node_key(node)).await?;
         }
         if record.expires_ms <= now_ms {
