@@ -485,6 +485,28 @@ async fn renew(cluster: &Cluster, at: u64) {
     keeper.renewed_at(at, Ok(until));
 }
 
+/// A node that lost its lease and stays up (`degrade`) claims nothing more
+/// and writes nothing: its record lapses, as an exited node's does, so that
+/// peers take its objects over once the lease expires.
+#[test]
+fn a_degraded_node_claims_nothing_and_leaves_its_record_to_lapse() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let a = cluster(&bucket, "a");
+        renew(&a, 0).await;
+        let (before, _) = bucket.get("nodes/a.json").await.unwrap().unwrap();
+        assert!(!a.is_degraded());
+        a.degrade();
+        assert!(a.is_degraded());
+        assert!(a.is_draining());
+        assert!(a.registry.left());
+        // A renewal would bring it back to life.
+        assert!(matches!(a.renew(1_000).await, Err(Error::NotHere(_))));
+        let (after, _) = bucket.get("nodes/a.json").await.unwrap().unwrap();
+        assert_eq!(after, before);
+    });
+}
+
 /// `cache::Timing::view` of `membership` is `cache-test.rs`'s `Sim::leases`.
 #[test]
 fn the_cache_view_is_the_simulations() {

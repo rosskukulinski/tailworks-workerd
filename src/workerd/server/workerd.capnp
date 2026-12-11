@@ -460,6 +460,24 @@ struct ClusterConfig {
   # `stopTimeoutMs` is not divided. A divisor of 0, or one that rounds a time down to 0 (above
   # 1000), fails the config. Bucket requests that stall past the shortened bounds fence the
   # instance, so leave this at 1 outside tests.
+
+  degradeOnLeaseLoss @8 :Bool = false;
+  # What an instance does once it cannot keep its lease, as when the bucket stops answering for
+  # longer than a renewal's bounds (about 8 seconds) or its clock drifts from the bucket's. By
+  # default it exits, while its lease still holds, so that its peers may take its Durable Objects
+  # over once the lease expires.
+  #
+  # With this set, it stays up instead and serves everything but replicated Durable Objects: its
+  # stateless Workers, and anything else that needs no lease. Before its lease expires it stops
+  # every Durable Object it runs, failing their requests in flight, and from then on fails every
+  # request for one at once, with an error that says that it left the cluster. It claims nothing
+  # more, adopts no alarms, and `GET /ready` on the cluster port answers 503. Its peers take its
+  # objects over once its lease expires, as they would after an exit. It does not rejoin: restart
+  # it once the bucket answers again, for it to serve Durable Objects again.
+  #
+  # An instance whose event loop does not answer in time, such as one stuck in a long turn, exits
+  # as before, since only the loop can stop the objects it runs. So does an instance with worker
+  # threads (`--multithreaded`), whose objects the coordinator's loop does not run.
 }
 
 struct TracingOptions {
