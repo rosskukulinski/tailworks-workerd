@@ -1021,10 +1021,22 @@ impl ClusterNode {
                 }
             };
             // Those an earlier process under this stable node id indexed, the first time
-            // (`Cluster::join`): no peer adopts them while this node is live.
-            for alarm in self.cluster.take_inherited() {
+            // (`Cluster::join`): no peer adopts them while this node is live. Those of a namespace
+            // no longer configured here go to the peers that serve it (`Cluster::hand_off`).
+            let (here, elsewhere): (Vec<_>, Vec<_>) = self
+                .cluster
+                .take_inherited()
+                .into_iter()
+                .partition(|alarm| {
+                    let namespaces = self.namespaces.borrow();
+                    namespaces
+                        .get(&alarm.namespace)
+                        .is_some_and(|ns| ns.upgrade().is_some())
+                });
+            for alarm in here {
                 schedule(alarm);
             }
+            self.cluster.hand_off(elsewhere).await;
             self.cluster.alarms_round(cluster::now_ms(), schedule).await;
         }
     }
