@@ -2,7 +2,7 @@
   "binary_crates": [
     "capnpc 0.28.1"
   ],
-  "checksum": "19497f8e21fea20afc8056c28d0c5a035bf5dedf4d29492429bd8fbe0d8e0f12",
+  "checksum": "c5388afbe81266923e1063690ff44069a38db668573a562cd7558b8bea92d2ed",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -710,11 +710,13 @@
             "aarch64-unknown-linux-gnu": {
               "BINDGEN_EXTRA_CLANG_ARGS": "-isystem $(execpath @llvm_linux_aarch64_llvm//:lib/clang/23/include)",
               "BORING_BSSL_SYSROOT": "$(execpath @sysroot_linux_aarch64//sysroot)",
+              "CLANG_PATH": "$(execpath @llvm_linux_aarch64_llvm//:bin/clang-23)",
               "LIBCLANG_PATH": "$(execpath @llvm_linux_aarch64_llvm//:libclang)"
             },
             "x86_64-unknown-linux-gnu": {
               "BINDGEN_EXTRA_CLANG_ARGS": "-isystem $(execpath @llvm_linux_x86_64_llvm//:lib/clang/23/include)",
               "BORING_BSSL_SYSROOT": "$(execpath @sysroot_linux_x86_64//sysroot)",
+              "CLANG_PATH": "$(execpath @llvm_linux_x86_64_llvm//:bin/clang-23)",
               "LIBCLANG_PATH": "$(execpath @llvm_linux_x86_64_llvm//:libclang)"
             }
           }
@@ -725,11 +727,13 @@
           ],
           "selects": {
             "aarch64-unknown-linux-gnu": [
+              "@llvm_linux_aarch64_llvm//:bin/clang-23",
               "@llvm_linux_aarch64_llvm//:lib/clang/23/include",
               "@llvm_linux_aarch64_llvm//:libclang",
               "@sysroot_linux_aarch64//sysroot:sysroot"
             ],
             "x86_64-unknown-linux-gnu": [
+              "@llvm_linux_x86_64_llvm//:bin/clang-23",
               "@llvm_linux_x86_64_llvm//:lib/clang/23/include",
               "@llvm_linux_x86_64_llvm//:libclang",
               "@sysroot_linux_x86_64//sysroot:sysroot"
