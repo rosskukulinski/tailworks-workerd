@@ -438,6 +438,79 @@ impl Index {
         Ok(inherited)
     }
 
+    /// Hands inherited `alarms` (`inherit`) whose namespace this process
+    /// does not serve, its configuration having changed since the earlier
+    /// one, to the peers that do. No peer adopts them from under this node,
+    /// which is live, and its scheduler has no namespace to run them in.
+    ///
+    /// They move under a fresh id that no process runs under, recorded as
+    /// a long-dead node's (`Registry::record_dead`): each peer's next round
+    /// finds it dead and the peers serving each namespace adopt their
+    /// share, as they would a dead node's (`adopt_for`), or leave it there
+    /// until one serves it. Each is put there before this node's entry goes
+    /// (by `tidy`), so it is never in neither; should the record not land,
+    /// the search for orphans finds them. Answers those that did not move,
+    /// to try again.
+    pub async fn hand_off(&self, registry: &Registry, alarms: Vec<Adopted>) -> Vec<Adopted> {
+        if alarms.is_empty() {
+            return alarms;
+        }
+        let to = crate::random_id();
+        let to = to.as_str();
+        let indexed: Vec<_> = {
+            let armed = self.armed.borrow();
+            alarms
+                .into_iter()
+                .map(|a| {
+                    let key = (a.namespace.clone(), a.actor.clone());
+                    let entry = armed.get(&key).and_then(|x| x.indexed.clone());
+                    (a, entry)
+                })
+                .collect()
+        };
+        let mut results = stream::iter(indexed)
+            .map(|(alarm, entry)| async move {
+                let put = match &entry {
+                    Some(entry) => self.alarms.put(to, entry, alarm.name.as_deref()).await,
+                    None => Ok(()),
+                };
+                (alarm, entry, put)
+            })
+            .buffer_unordered(CONCURRENCY);
+        let mut moved = Vec::new();
+        let mut failed = Vec::new();
+        while let Some((alarm, entry, put)) = results.next().await {
+            match put {
+                Ok(()) => moved.push((alarm, entry)),
+                Err(e) => {
+                    tracing::warn!("handing off an inherited alarm: {e}");
+                    failed.push(alarm);
+                }
+            }
+        }
+        drop(results);
+        if moved.is_empty() {
+            return failed;
+        }
+        tracing::info!(
+            "cluster: handing {} inherited alarm(s) for namespaces not configured here to the \
+             peers that serve them, as node {to}",
+            moved.len()
+        );
+        if let Err(e) = registry.record_dead(to).await {
+            tracing::warn!(
+                "recording {to} for its alarms' adoption, left to the orphan search: {e}"
+            );
+        }
+        let mut armed = self.armed.borrow_mut();
+        let mut stale = self.stale.borrow_mut();
+        for (alarm, entry) in moved {
+            armed.remove(&(alarm.namespace, alarm.actor));
+            stale.extend(entry);
+        }
+        failed
+    }
+
     /// Take over this node's share of `dead` nodes' alarms, selecting the
     /// eligible serving nodes per entry's namespace (`eligible(&entry.namespace)`):
     /// each is indexed here before it goes there, so it is never in neither.

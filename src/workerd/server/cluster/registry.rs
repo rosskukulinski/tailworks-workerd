@@ -671,6 +671,27 @@ impl Registry {
         Ok(self.bucket.get(&node_key(node)).await?.is_some())
     }
 
+    /// Records `node`, an id no process runs under, as a node long dead, so
+    /// that every peer's listing names it dead and the peers serving each of
+    /// its alarms' namespaces adopt them (`Index::hand_off`). Write it after
+    /// the alarms: a long-expired record with none is deleted
+    /// (`read_node`), which is what becomes of this one once they are
+    /// adopted.
+    pub async fn record_dead(&self, node: &str) -> Result<()> {
+        let record = NodeRecord {
+            node: node.to_owned(),
+            address: String::new(),
+            expires_ms: 0,
+            instance: 0,
+            draining: true,
+            write: 0,
+            namespaces: Some(Vec::new()),
+            stable: false,
+        };
+        let body = serde_json::to_vec(&record)?;
+        self.bucket.put(&node_key(node), body, &[]).await
+    }
+
     /// Dead nodes whose records remain, as of the last listing.
     pub fn dead(&self) -> Vec<String> {
         self.shared.lock().dead.clone()
