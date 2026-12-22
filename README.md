@@ -90,6 +90,29 @@ Then update tailworks' pin to the new release
 `patched/v<version>` branch. To change a patch for the same version, add
 a commit and release `-tw.<n+1>`.
 
+## Tracking workerd's releases
+
+`sync-upstream.sh` automates the version bump above as far as it can go
+without a person. Run it in a clone (with `upstream` set as above) by hand
+or on a timer. It:
+
+1. fast-forwards the clone's `tailworks` branch;
+2. when workerd publishes a release `v<new>` with no `patched/v<new>`
+   yet, cherry-picks the newest `patched/v<old>`'s patches onto it in a
+   scratch worktree and, if they apply cleanly, pushes `patched/v<new>`
+   and the `v<new>` tag;
+3. starts the build workflow for `v<new>` (release 1) once, if there is
+   no `v<new>-tw.*` release yet. The workflow runs the cluster tests before
+   it builds, so patches that apply but break publish nothing;
+4. with `SYNC_BINARY_DIR` set, downloads the newest release's binary for
+   the machine it runs on into `$SYNC_BINARY_DIR/<tag>/` (checked against
+   `SHA256SUMS`) and points `$SYNC_BINARY_DIR/workerd-cluster` at it.
+
+If the patches conflict, it pushes nothing and reports the conflicting
+files (stderr and a macOS notification). Rebase by hand with `rebase.sh`
+and push `patched/v<new>` and `v<new>`; the next run starts the build.
+It never updates tailworks' pin.
+
 ## License
 
 workerd is licensed under the Apache License 2.0 (`LICENSE` on each
