@@ -151,8 +151,14 @@ fn a_restarted_stable_node_inherits_its_index() {
         let bucket = Bucket::memory("");
         let alarms = Alarms::new(bucket.clone());
         let crashed = Index::new(bucket.clone(), "n1", 0, 0);
-        crashed.arm("ns", "a", Some(b"room"), Some(20)).await.unwrap();
-        crashed.arm("ns", "a", Some(b"room"), Some(10)).await.unwrap();
+        crashed
+            .arm("ns", "a", Some(b"room"), Some(20))
+            .await
+            .unwrap();
+        crashed
+            .arm("ns", "a", Some(b"room"), Some(10))
+            .await
+            .unwrap();
         crashed.arm("ns", "b", None, Some(15)).await.unwrap();
         let last = crashed.seq.get();
         // It crashed before tidying: a has two entries.
@@ -176,9 +182,128 @@ fn a_restarted_stable_node_inherits_its_index() {
         restarted.tidy().await;
         assert_eq!(listed(&alarms, "n1").await, [at(10, "a"), at(15, "b")]);
         // The alarm moves later as it would have under the last process.
-        restarted.arm("ns", "a", Some(b"room"), Some(30)).await.unwrap();
+        restarted
+            .arm("ns", "a", Some(b"room"), Some(30))
+            .await
+            .unwrap();
         restarted.tidy().await;
         assert_eq!(listed(&alarms, "n1").await, [at(15, "b"), at(30, "a")]);
+    });
+}
+
+/// The node ids with entries, other than `known`.
+async fn others(alarms: &Alarms, known: &[&str]) -> Vec<String> {
+    let mut nodes = alarms.nodes().await.unwrap();
+    nodes.retain(|n| !known.contains(&n.as_str()));
+    nodes
+}
+
+#[test]
+fn a_restarted_stable_node_hands_off_alarms_of_namespaces_it_no_longer_serves() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let crashed = Index::new(bucket.clone(), "n1", 0, 1_000_000);
+        crashed.arm("a", "x", None, Some(10)).await.unwrap();
+        crashed
+            .arm("b", "y", Some(b"room"), Some(20))
+            .await
+            .unwrap();
+
+        // It restarts under the same id configured with "a" only; p serves "b".
+        let reg_n1 = Registry::new(bucket.clone(), "n1", "n1:1", 10_000)
+            .stable(true)
+            .with_namespaces(vec!["a".into()]);
+        let reg_p =
+            Registry::new(bucket.clone(), "p", "p:1", 10_000).with_namespaces(vec!["b".into()]);
+        reg_n1.renew(200_000).await.unwrap();
+        reg_p.renew(200_000).await.unwrap();
+        let restarted = Index::new(bucket.clone(), "n1", 0, 1_000_000);
+        let inherited = restarted.inherit().await.unwrap();
+        let (here, elsewhere): (Vec<_>, Vec<_>) =
+            inherited.into_iter().partition(|a| a.namespace == "a");
+        assert_eq!(here.len(), 1);
+        assert!(restarted.hand_off(&reg_n1, elsewhere).await.is_empty());
+
+        // The alarm sits under a fresh id, recorded dead, before n1's entry goes.
+        let to = others(&alarms, &["n1"]).await;
+        assert_eq!(to.len(), 1);
+        let to = to[0].clone();
+        assert_eq!(listed(&alarms, &to).await, [at(20, "y")]);
+        assert!(reg_p.recorded(&to).await.unwrap());
+        restarted.tidy().await;
+        assert_eq!(listed(&alarms, "n1").await, [at(10, "x")]);
+
+        // n1's round leaves it alone: n1 does not serve "b".
+        reg_n1.peers(200_000).await.unwrap();
+        let mut adopted_n1 = Vec::new();
+        restarted
+            .round(&reg_n1, 200_000, |x| adopted_n1.push(x))
+            .await;
+        assert!(adopted_n1.is_empty());
+        assert_eq!(listed(&alarms, &to).await, [at(20, "y")]);
+
+        // p's next listing finds the id dead, and p adopts the alarm, name and all.
+        reg_p.peers(200_000).await.unwrap();
+        assert!(reg_p.dead().contains(&to));
+        let idx_p = Index::new(bucket.clone(), "p", 0, 1_000_000);
+        let mut adopted_p = Vec::new();
+        idx_p.round(&reg_p, 200_000, |x| adopted_p.push(x)).await;
+        assert_eq!(
+            adopted_p,
+            [Adopted {
+                namespace: "b".into(),
+                actor: "y".into(),
+                name: Some(b"room".to_vec()),
+                at_ms: 20,
+            }]
+        );
+        assert_eq!(listed(&alarms, "p").await, [at(20, "y")]);
+        assert!(alarms.list(&to).await.unwrap().is_empty());
+
+        // With its alarms gone, the next listing deletes the record.
+        reg_p.peers(201_000).await.unwrap();
+        assert!(!reg_p.recorded(&to).await.unwrap());
+    });
+}
+
+#[test]
+fn a_handed_off_alarm_waits_for_a_node_serving_its_namespace() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let crashed = Index::new(bucket.clone(), "n1", 0, 1_000_000);
+        crashed.arm("b", "y", None, Some(20)).await.unwrap();
+
+        let reg_n1 = Registry::new(bucket.clone(), "n1", "n1:1", 10_000)
+            .stable(true)
+            .with_namespaces(vec!["a".into()]);
+        reg_n1.renew(200_000).await.unwrap();
+        let restarted = Index::new(bucket.clone(), "n1", 0, 1_000_000);
+        let inherited = restarted.inherit().await.unwrap();
+        assert!(restarted.hand_off(&reg_n1, inherited).await.is_empty());
+        restarted.tidy().await;
+        assert!(alarms.list("n1").await.unwrap().is_empty());
+        let to = others(&alarms, &["n1"]).await.remove(0);
+
+        // Nobody serves "b": the alarm and its record stay, however long.
+        reg_n1.peers(900_000).await.unwrap();
+        restarted
+            .round(&reg_n1, 900_000, |_| panic!("adopted"))
+            .await;
+        assert_eq!(listed(&alarms, &to).await, [at(20, "y")]);
+        assert!(reg_n1.recorded(&to).await.unwrap());
+
+        // Until one does.
+        let reg_q =
+            Registry::new(bucket.clone(), "q", "q:1", 10_000).with_namespaces(vec!["b".into()]);
+        reg_q.renew(900_000).await.unwrap();
+        reg_q.peers(900_000).await.unwrap();
+        let idx_q = Index::new(bucket, "q", 0, 1_000_000);
+        let mut adopted = Vec::new();
+        idx_q.round(&reg_q, 900_000, |x| adopted.push(x)).await;
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(listed(&alarms, "q").await, [at(20, "y")]);
     });
 }
 

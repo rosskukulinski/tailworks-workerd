@@ -721,6 +721,14 @@ impl Cluster {
         std::mem::take(&mut *self.inherited.borrow_mut())
     }
 
+    /// Hands inherited alarms (`take_inherited`) whose namespace this
+    /// instance does not serve to the peers that do (`Index::hand_off`);
+    /// those that did not move are inherited again, for the next round.
+    pub async fn hand_off(&self, alarms: Vec<Adopted>) {
+        let failed = self.alarms.hand_off(&self.registry, alarms).await;
+        self.inherited.borrow_mut().extend(failed);
+    }
+
     /// From here on, the lease thread watches the event loop that
     /// `progress` counts, and fences the node once it makes no progress for
     /// `Timing::stall_ms`. For once the node serves: linking, after `join`,
