@@ -215,7 +215,10 @@ fn a_stable_node_id_takes_its_record_over_once() {
         };
         let body = serde_json::to_vec(&other).unwrap();
         bucket.put(&node_key("a"), body, &[]).await.unwrap();
-        assert!(matches!(restarted.renew(5_000).await, Err(Error::Fenced(_))));
+        assert!(matches!(
+            restarted.renew(5_000).await,
+            Err(Error::Fenced(_))
+        ));
     });
 }
 
