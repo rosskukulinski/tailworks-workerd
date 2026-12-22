@@ -27,6 +27,12 @@ with a config that doesn't set it behaves like the stock one.
    it inherits for namespaces it no longer serves to the peers that serve
    them, instead of leaving them unrun.
 
+From v1.20261219.1 (`-tw.3` on) the branch also carries a build fix that
+workerd's own release lacks: boring-sys's bindgen uses the hermetic clang
+(`CLANG_PATH`) instead of the runner's `/usr/bin/clang`, whose host
+headers otherwise break the Linux builds. Drop it once workerd fixes this
+upstream; until then `sync-upstream.sh` carries it forward like a patch.
+
 The write-ups (motivation, design, tests) are in tailworks'
 `docs/design/upstream/`.
 
