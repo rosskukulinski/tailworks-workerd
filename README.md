@@ -23,6 +23,9 @@ with a config that doesn't set it behaves like the stock one.
 2. **Let a cluster instance keep a stable node id across restarts**
    (`nodeId`, or `WORKERD_CLUSTER_NODE_ID`). Without it, a restarted
    process waits out its dead predecessor's lease (tailworks#697).
+   From v1.20261219.1 (`-tw.2` on), a restarted process hands the alarms
+   it inherits for namespaces it no longer serves to the peers that serve
+   them, instead of leaving them unrun.
 
 The write-ups (motivation, design, tests) are in tailworks'
 `docs/design/upstream/`.
