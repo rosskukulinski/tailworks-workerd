@@ -213,7 +213,7 @@ fn a_connect_names_an_instance_id() {
 fn a_degrading_instance_leaves_the_exit_its_time() {
     let ms = Duration::from_millis;
     let exit = FENCE_SLACK + FENCE_LOG_WAIT;
-    assert_eq!(degrade_wait(ms(5_000)), Some(ms(5_000) - exit));
+    assert_eq!(degrade_wait(ms(5_000)), ms(5_000).checked_sub(exit));
     assert_eq!(degrade_wait(exit + ms(1)), Some(ms(1)));
     assert_eq!(degrade_wait(exit), None);
     assert_eq!(degrade_wait(ms(5)), None);
