@@ -38,10 +38,11 @@ The write-ups (motivation, design, tests) are in tailworks'
 
 Each release has, for darwin-arm64, linux-arm64 and linux-amd64:
 
-- `workerd-cluster-<os>-<arch>`: the binary, stripped and built with
+- `workerd-cluster-<os>-<arch>`: the binary, built with
   workerd's own release configuration for that target
   (`release_macos_arm64`, `release_linux_arm64`, `release_linux_x64`).
-  The darwin binary is ad-hoc signed.
+  The darwin binary is ad-hoc signed. Built with `--strip=always`, as
+  workerd's own releases are.
 - `manifest.json`: the workerd version, the commit, each patch's SHA-256
   and each binary's SHA-256 and bazel config.
 - `000N-*.patch`: the patches, as `git format-patch` output against
