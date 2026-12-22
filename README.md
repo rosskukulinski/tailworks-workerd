@@ -1,0 +1,97 @@
+# tailworks-workerd
+
+[workerd](https://github.com/cloudflare/workerd) with the patches that
+[tailworks](https://github.com/rosskukulinski/tailworks) needs for
+replicated Durable Object storage (workerd's cluster mode). tailworks
+releases ship this build as `bin/workerd-cluster`, next to the stock
+`bin/workerd`, and run it only for workloads in cluster mode. Its design is
+tailworks' ADR "Releases ship a patched workerd"
+(`docs/design/adr/*patched-workerd.md` in the tailworks repository).
+
+This is not a Cloudflare project. Report problems with these builds to
+tailworks, not to workerd.
+
+## What is patched
+
+Each patch adds an opt-in `ClusterConfig` setting. A patched workerd run
+with a config that doesn't set it behaves like the stock one.
+
+1. **Keep serving without Durable Objects when a cluster node loses its
+   lease** (`degradeOnLeaseLoss`). Without it, a node that can't renew its
+   lease exits the process, taking the stateless Worker down with the
+   objects (tailworks#696).
+2. **Let a cluster instance keep a stable node id across restarts**
+   (`nodeId`, or `WORKERD_CLUSTER_NODE_ID`). Without it, a restarted
+   process waits out its dead predecessor's lease (tailworks#697).
+
+The write-ups (motivation, design, tests) are in tailworks'
+`docs/design/upstream/`.
+
+## Branches, tags and releases
+
+| Ref | What it is |
+| --- | --- |
+| `tailworks` (default) | This README, the build workflow and `rebase.sh`. No workerd source. |
+| `patched/v<version>` | workerd's `v<version>` tag plus the patches, one commit each. |
+| `v<version>` | workerd's own tag, mirrored as the patches' base. |
+| `v<version>-tw.<n>` | A release: build `n` of `patched/v<version>`. |
+
+Each release has, for darwin-arm64, linux-arm64 and linux-amd64:
+
+- `workerd-cluster-<os>-<arch>`: the binary, stripped and built with
+  workerd's own release configuration for that target
+  (`release_macos_arm64`, `release_linux_arm64`, `release_linux_x64`).
+  The darwin binary is ad-hoc signed.
+- `manifest.json`: the workerd version, the commit, each patch's SHA-256
+  and each binary's SHA-256 and bazel config.
+- `000N-*.patch`: the patches, as `git format-patch` output against
+  `v<version>`.
+- `SHA256SUMS`.
+
+tailworks pins one release (tag and binary hashes) and checks the hashes
+when it fetches the binaries.
+
+## Building a release
+
+Run the **Build patched workerd** workflow (Actions tab, or
+`gh workflow run build.yml -R rosskukulinski/tailworks-workerd -f version=<version> -f release=<n>`).
+For each target it:
+
+1. runs workerd's cluster tests (`cluster_test`, `cluster-logic_test`,
+   `workerd-cli_test`, `workerd-server_test`) in the release configuration;
+2. builds `//src/workerd/server:workerd`;
+3. checks that the binary runs, reports the pinned version, has both
+   changes, is for the right arch, and (Linux) needs no glibc newer than
+   2.35;
+
+and then publishes the release. With `publish=false` it only builds and
+tests.
+
+## On a workerd version bump
+
+tailworks pins workerd in its `package-lock.json`. When that moves to a
+new version:
+
+```sh
+git clone https://github.com/rosskukulinski/tailworks-workerd && cd tailworks-workerd
+git remote add upstream https://github.com/cloudflare/workerd
+git show origin/tailworks:rebase.sh > /tmp/rebase.sh
+sh /tmp/rebase.sh <old-version> <new-version>
+# resolve any conflicts, then run the cluster tests:
+bazel test //src/workerd/server/cluster:cluster_test \
+  //src/workerd/server/cluster/logic:cluster-logic_test \
+  //src/workerd/server:workerd-cli_test //src/workerd/server/server:workerd-server_test
+git push origin patched/v<new-version> v<new-version>
+gh workflow run build.yml -R rosskukulinski/tailworks-workerd -f version=<new-version> -f release=1
+```
+
+Then update tailworks' pin to the new release
+(`scripts/workerd-cluster.json` there). Don't rewrite a published
+`patched/v<version>` branch. To change a patch for the same version, add
+a commit and release `-tw.<n+1>`.
+
+## License
+
+workerd is licensed under the Apache License 2.0 (`LICENSE` on each
+`patched/v<version>` branch). The patches are modifications under the
+same license; each patch commit states what it changes.

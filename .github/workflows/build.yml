@@ -1,0 +1,185 @@
+# Build patched workerd: build and test patched/v<version> for each target
+# tailworks releases, and publish them as the release v<version>-tw.<n>.
+# See README.md.
+name: Build patched workerd
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'workerd version (builds branch patched/v<version>), e.g. 1.20261217.1'
+        required: true
+      release:
+        description: 'Build number n: the release is v<version>-tw.<n>'
+        required: true
+        default: '1'
+      publish:
+        description: 'Publish the release (off: build and test only)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ inputs.version }}
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - id: meta
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE: ${{ inputs.release }}
+          PUBLISH: ${{ inputs.publish }}
+          REPO: https://github.com/${{ github.repository }}
+        run: |
+          echo "$VERSION" | grep -Eqx '1\.[0-9]{8}\.[0-9]+' || { echo "::error::version $VERSION is not a workerd version"; exit 1; }
+          echo "$RELEASE" | grep -Eqx '[1-9][0-9]*' || { echo "::error::release $RELEASE is not a positive integer"; exit 1; }
+          commit=$(git ls-remote "$REPO" "refs/heads/patched/v$VERSION" | cut -f1)
+          [ -n "$commit" ] || { echo "::error::no branch patched/v$VERSION"; exit 1; }
+          tag=v$VERSION-tw.$RELEASE
+          if [ "$PUBLISH" = true ] && [ -n "$(git ls-remote "$REPO" "refs/tags/$tag")" ]; then
+            echo "::error::$tag exists already; use the next release number"; exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building patched/v$VERSION at $commit as $tag" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-latest
+            config: release_macos_arm64
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            config: release_linux_arm64
+          - target: linux-amd64
+            runner: ubuntu-24.04
+            config: release_linux_x64
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      VERSION: ${{ inputs.version }}
+      TARGET: ${{ matrix.target }}
+      CONFIG: ${{ matrix.config }}
+    steps:
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
+          show-progress: false
+      - uses: actions/cache@v4
+        with:
+          path: ~/bazel-disk-cache
+          key: bazel-${{ matrix.target }}-${{ needs.meta.outputs.commit }}
+          restore-keys: bazel-${{ matrix.target }}-
+      # workerd's own runner setup (toolchain on Windows, git hooks); it
+      # skips the googlesource credentials when the cookie is empty.
+      - uses: ./.github/actions/setup-runner
+        with:
+          GOOGLESOURCE_COOKIE: ''
+      - name: Test
+        run: |
+          bazel test --disk_cache="$HOME/bazel-disk-cache" --config="$CONFIG" --test_output=errors \
+            //src/workerd/server/cluster:cluster_test \
+            //src/workerd/server/cluster/logic:cluster-logic_test \
+            //src/workerd/server:workerd-cli_test \
+            //src/workerd/server/server:workerd-server_test
+      - name: Build
+        run: bazel build --disk_cache="$HOME/bazel-disk-cache" --config="$CONFIG" --strip=always //src/workerd/server:workerd
+      - name: Check and stage
+        run: |
+          set -eu
+          mkdir -p out
+          bin=out/workerd-cluster-$TARGET
+          cp bazel-bin/src/workerd/server/workerd "$bin"
+          chmod 755 "$bin"
+          v=$("$bin" --version)
+          want=$(echo "$VERSION" | sed -E 's/^1\.([0-9]{4})([0-9]{2})([0-9]{2})\..*/\1-\2-\3/')
+          case $v in *"$want"*) ;; *) echo "::error::the binary says '$v', want $want"; exit 1 ;; esac
+          LC_ALL=C grep -q -a degradeOnLeaseLoss "$bin" || { echo "::error::no degradeOnLeaseLoss"; exit 1; }
+          LC_ALL=C grep -q -a WORKERD_CLUSTER_NODE_ID "$bin" || { echo "::error::no WORKERD_CLUSTER_NODE_ID"; exit 1; }
+          f=$(file -b "$bin")
+          echo "$f"
+          case $TARGET in
+          darwin-arm64) want_arch='Mach-O 64-bit executable arm64' ;;
+          linux-arm64) want_arch='ELF 64-bit LSB .*ARM aarch64' ;;
+          linux-amd64) want_arch='ELF 64-bit LSB .*x86-64' ;;
+          esac
+          echo "$f" | grep -Eq "$want_arch" || { echo "::error::not a $TARGET binary"; exit 1; }
+          if [ "${TARGET%%-*}" = linux ]; then
+            # tailworks' install.sh accepts glibc 2.35 and newer.
+            g=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+            echo "needs glibc $g"
+            [ "$(printf '%s\n2.35\n' "$g" | sort -V | tail -1)" = 2.35 ] || { echo "::error::needs glibc $g, newer than 2.35"; exit 1; }
+          else
+            codesign --force --sign - "$bin"
+          fi
+          echo "$CONFIG" > "out/workerd-cluster-$TARGET.config"
+          echo "$TARGET: $v, $(du -h "$bin" | cut -f1), $f" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workerd-cluster-${{ matrix.target }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    needs: [meta, build]
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      COMMIT: ${{ needs.meta.outputs.commit }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
+          fetch-depth: 0
+          filter: blob:none
+          show-progress: false
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Patches, manifest and checksums
+        run: |
+          set -eu
+          git -C src fetch --quiet --filter=blob:none https://github.com/cloudflare/workerd "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          git -C src format-patch --quiet -o "$PWD/out" "v$VERSION..$COMMIT"
+          cd out
+          patches=$(for p in 0*.patch; do jq -n --arg name "$p" --arg sha256 "$(sha256sum "$p" | cut -d' ' -f1)" '{name: $name, sha256: $sha256}'; done | jq -s .)
+          targets=$(for c in workerd-cluster-*.config; do t=${c#workerd-cluster-}; t=${t%.config}; jq -n --arg t "$t" --arg config "$(cat "$c")" --arg sha256 "$(sha256sum "workerd-cluster-$t" | cut -d' ' -f1)" '{($t): {config: $config, sha256: $sha256}}'; done | jq -s add)
+          rm -f workerd-cluster-*.config
+          jq -n --arg workerd "$VERSION" --arg tag "v$VERSION" --arg release "$TAG" --arg commit "$COMMIT" \
+            --argjson patches "$patches" --argjson targets "$targets" \
+            '{workerd: $workerd, tag: $tag, release: $release, commit: $commit, patches: $patches, targets: $targets}' > manifest.json
+          cat manifest.json
+          sha256sum * > SHA256SUMS
+      - name: Publish
+        run: |
+          cat > notes.md <<EOF
+          workerd [v$VERSION](https://github.com/cloudflare/workerd/releases/tag/v$VERSION) with the tailworks patches (branch [patched/v$VERSION](https://github.com/${{ github.repository }}/tree/$COMMIT)), built by [this run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+
+          See the [README](https://github.com/${{ github.repository }}#readme) for what the patches do and what each file is.
+          EOF
+          gh release create "$TAG" --repo "${{ github.repository }}" --target "$COMMIT" --title "$TAG" --notes-file notes.md out/*
