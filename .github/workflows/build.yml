@@ -72,17 +72,22 @@ jobs:
       VERSION: ${{ inputs.version }}
       TARGET: ${{ matrix.target }}
       CONFIG: ${{ matrix.config }}
+      # The disk cleanup below removes the runner's Android SDK, which
+      # workerd's rules_android would otherwise find through these.
+      ANDROID_HOME: ''
+      ANDROID_SDK_ROOT: ''
+      ANDROID_NDK_HOME: ''
     steps:
       - name: Free disk space
         if: runner.os == 'Linux'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.meta.outputs.commit }}
           show-progress: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: ~/bazel-disk-cache
           key: bazel-${{ matrix.target }}-${{ needs.meta.outputs.commit }}
@@ -150,7 +155,7 @@ jobs:
       TAG: ${{ needs.meta.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.meta.outputs.commit }}
           fetch-depth: 0
